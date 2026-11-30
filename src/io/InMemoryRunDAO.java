@@ -1,6 +1,7 @@
-package dao;
+package io;
 
-import model.JobRun;
+import core.JobRun;
+import core.RunDAO;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -8,7 +9,9 @@ import java.util.Map;
 
 /**
  * CLASS: InMemoryRunDAO
- * WHAT IS THIS CLASS?: Phase 1 in-memory implementation of RunDAO.
+ * SYLLABUS TOPIC: Unit 2, 3 & 4 Synchronized LinkedHashMap Repository
+ * WHAT IS THIS CLASS?: Phase 1 in-memory implementation of RunDAO; Phase 2 will
+ * add JdbcRunDAO and CSV file persistence inside this same io package.
  */
 public class InMemoryRunDAO implements RunDAO {
     private final Map<String, JobRun> runs = new LinkedHashMap<>();

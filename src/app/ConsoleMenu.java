@@ -1,18 +1,19 @@
-package ui;
+package app;
 
-import dao.RunDAO;
-import demo.RaceConditionDemo;
-import exception.InvalidJobException;
-import model.Job;
-import model.JobRun;
-import report.ReportFormatter;
-import service.JobEngine;
+import core.Job;
+import core.JobRun;
+import core.RunDAO;
+import core.SteadyStateException.InvalidJobException;
+import engine.JobEngine;
+import engine.RaceConditionDemo;
 import java.util.List;
 import java.util.Scanner;
 
 /**
  * CLASS: ConsoleMenu
- * WHAT IS THIS CLASS?: Interactive console UI with input validation loops.
+ * SYLLABUS TOPIC: Unit 1 & 6 Defensive Scanner Menu & Wrapper Conversion
+ * WHAT IS THIS CLASS?: Interactive 8-option console UI with input validation
+ * and checked-exception handling.
  */
 public class ConsoleMenu {
     private final Scanner in = new Scanner(System.in);
@@ -20,8 +21,7 @@ public class ConsoleMenu {
     private final RunDAO dao;
     private final ReportFormatter formatter;
 
-    public ConsoleMenu(JobEngine engine, RunDAO dao,
-                       ReportFormatter formatter) {
+    public ConsoleMenu(JobEngine engine, RunDAO dao, ReportFormatter formatter) {
         this.engine = engine;
         this.dao = dao;
         this.formatter = formatter;
