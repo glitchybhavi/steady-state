@@ -1,13 +1,15 @@
-package model;
+package core;
 
-import step.Step;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * CLASS: StepDefinition
- * WHAT IS THIS CLASS?: Blueprint for one step: id, task, dependencies, retries, timeout.
+ * SYLLABUS TOPIC: Unit 1 & 2 - Encapsulation, Validation & Defensive Copy
+ * WHAT IS THIS CLASS?: Immutable blueprint for one step: id, task, dependencies,
+ * retry budget, and timeout limit.
  */
 public class StepDefinition {
     private final String id;
@@ -17,7 +19,7 @@ public class StepDefinition {
     private final int timeoutSeconds;
 
     public StepDefinition(String id, Step task, List<String> dependsOn,
-                          int maxRetries, int timeoutSeconds) {
+            int maxRetries, int timeoutSeconds) {
         if (id == null || id.trim().isEmpty()) {
             throw new IllegalArgumentException("step id is empty");
         }
@@ -25,16 +27,30 @@ public class StepDefinition {
             throw new IllegalArgumentException("task is null");
         }
         if (maxRetries < 0) {
-            throw new IllegalArgumentException("maxRetries < 0");
+            throw new IllegalArgumentException("maxRetries cannot be negative");
         }
         if (timeoutSeconds <= 0) {
             throw new IllegalArgumentException("timeout must be positive");
         }
+
         this.id = id.trim();
         this.task = task;
-        this.dependsOn = new ArrayList<>(dependsOn);
+        this.dependsOn = copyUniqueDependencies(dependsOn);
         this.maxRetries = maxRetries;
         this.timeoutSeconds = timeoutSeconds;
+    }
+
+    private List<String> copyUniqueDependencies(List<String> input) {
+        if (input == null || input.isEmpty()) {
+            return new ArrayList<>();
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (String dep : input) {
+            if (dep != null && !dep.trim().isEmpty()) {
+                unique.add(dep.trim());
+            }
+        }
+        return new ArrayList<>(unique);
     }
 
     public String getId() {
@@ -46,7 +62,7 @@ public class StepDefinition {
     }
 
     public List<String> getDependsOn() {
-        return Collections.unmodifiableList(dependsOn);
+        return new ArrayList<>(dependsOn);
     }
 
     public int getMaxRetries() {

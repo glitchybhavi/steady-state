@@ -1,184 +1,101 @@
-# SteadyState
+# SteadyState — DAG Job Orchestrator (Java 25CSE0202)
 
-![Java](https://img.shields.io/badge/Java-Core%20Java%20SE%208%2B-007396?style=flat-square&logo=openjdk&logoColor=white)
+A multithreaded Directed Acyclic Graph (DAG) workflow runner built in pure Core Java for **Programming in Java (`25CSE0202`)**, 3rd Semester B.E. CSE, Chitkara University.
 
-SteadyState is a dependency-aware job orchestrator written in pure Core Java SE. It models multi-step workflows as Directed Acyclic Graphs (DAGs), validates dependencies before execution, runs independent steps concurrently across a worker thread pool, retries transient failures with configurable backoff, interrupts timed-out tasks, and propagates permanent failures according to pluggable policies.
+---
 
-## Case Study: Windmill Electricity Generation Pipeline
+## 1. Problem Statement
 
-Consider a wind turbine control pipeline that converts wind into grid-ready electricity. Some mechanical adjustments must happen in sequence, while others can safely execute in parallel once sensor data is available:
+Data and backend pipelines rarely consist of one linear script — tasks depend on upstream tasks, independent branches should execute in parallel, transient faults need retries with backoff, slow steps must time out without hanging the whole job, and circular dependencies must be rejected before execution begins.
 
-1. `read_wind_sensors` measures wind speed and direction.
-2. `adjust_blade_pitch` and `align_nacelle_yaw` run in parallel to position the rotor and nacelle.
-3. `engage_generator` waits until both pitch and yaw adjustments finish before spinning up AC power generation.
-4. `step_up_voltage` raises output voltage through the transformer.
-5. `sync_to_grid` matches grid frequency and dispatches power.
+**SteadyState** solves this as a clean, local console-based Java workflow orchestrator for developers and students who want to define multi-step DAG jobs, validate them safely, execute independent steps concurrently across worker threads, track live lifecycle events, and inspect run reports.
 
-```mermaid
-flowchart LR
-    A[read_wind_sensors] --> B[adjust_blade_pitch]
-    A --> C[align_nacelle_yaw]
-    B --> D[engage_generator]
-    C --> D
-    D --> E[step_up_voltage]
-    E --> F[sync_to_grid]
+---
 
-    style A fill:#E3F2FD,stroke:#1565C0,color:#0D47A1
-    style B fill:#E8F5E9,stroke:#2E7D32,color:#1B5E20
-    style C fill:#E8F5E9,stroke:#2E7D32,color:#1B5E20
-    style D fill:#FFF8E1,stroke:#EF6C00,color:#E65100
-    style E fill:#F3E5F5,stroke:#6A1B9A,color:#4A148C
-    style F fill:#F3E5F5,stroke:#6A1B9A,color:#4A148C
+## 2. Project Objectives & Scope
+
+### Phase 1 Objectives (CE-3 — Completed)
+- Model jobs, immutable step blueprints (`StepDefinition`), and live execution records (`JobRun`, `StepRun`).
+- Validate every job before execution: reject empty jobs, duplicate IDs, self-loops, missing prerequisites, and circular dependencies via **Kahn's $O(V + E)$ topological sort**.
+- Execute independent DAG branches concurrently across worker threads using a thread-safe **Producer–Consumer `ReadyQueue`** (`PriorityQueue` + `synchronized` + `wait()`/`notifyAll()`).
+- Enforce per-step timeouts using dedicated daemon threads (`join(timeoutMillis)` + `isAlive()` + `interrupt()` + `StepTimeoutException`), configurable retry policies (`FixedDelay`, `ExponentialBackoff`), and graph-aware failure policies (`SkipDependents` via BFS, `FailFast`).
+- Persist run history through a clean `RunDAO` interface (`InMemoryRunDAO` in Phase 1) and render aligned reports via `ReportFormatter`.
+
+### Phase 2 Planned Scope (CE-4 — Upcoming)
+- **JDBC Persistence (`io/DBConnection.java`, `io/JdbcRunDAO.java`):** Swap in MySQL CRUD + `PreparedStatement` + transactions implementing `core.RunDAO`.
+- **CSV File Handling & Generics (`io/CsvJobLoader.java`, `io/CsvReportExporter.java`, `core/Repository<T>`):** Import DAG definitions and export run history via `BufferedReader`/`BufferedWriter` with try-with-resources.
+- **Stream API Analytics (`app/StreamAnalyticsFormatter.java`):** Implement `app.ReportFormatter` using lambdas, `filter`/`map`/`sorted`, and `Collectors.groupingBy` / `summarizingLong`.
+- **Crash Recovery (`JobEngine.resume()`):** Startup-only rehydration resetting persisted `RUNNING` rows back to `PENDING` before workers start.
+
+---
+
+## 3. Architecture & Data Flow
+
+The codebase is organized into **29 production `.java` files** (**46 named Java types**) across **6 strictly acyclic packages**, plus **2 automated test files** kept cleanly under `test/`:
+
+```text
+main/ (1 file) ──► app/ (5 files) ──► engine/ (4 files) ──► steps/ (7 files) ──► core/ (11 files, 0 outbound deps)
+                                  └──► io/     (1 file)  ───────────────────────► core/
 ```
 
-With SteadyState:
-- **Parallelism**: `adjust_blade_pitch` and `align_nacelle_yaw` run simultaneously on separate worker threads.
-- **Retries**: If `adjust_blade_pitch` hits a transient actuator error, the engine backs off on a timer thread and retries without blocking other workers.
-- **Timeouts**: If a hardware step hangs past its configured `timeoutSeconds`, the watchdog interrupts the worker and records a `StepTimeoutException`.
-- **Failure Isolation**: If `adjust_blade_pitch` fails permanently, `SkipDependentsPolicy` skips `engage_generator`, `step_up_voltage`, and `sync_to_grid` so power is never dispatched without proper blade alignment, while `align_nacelle_yaw` completes independently.
+### Runtime Execution Flow
+1. `main.SteadyStateApplication` wires `InMemoryRunDAO`, `RetryPolicy`, `FailurePolicy`, `SchedulingStrategy`, `ConsoleRunListener`, and `PlainTextReportFormatter`.
+2. `engine.JobEngine.execute(Job)` calls `DependencyGraph.from(job)` to validate structure and run Kahn's cycle check.
+3. `JobEngine` starts `workerCount` plain `Thread` workers consuming from `ReadyQueue` (`PriorityQueue` + `wait()`/`notifyAll()`) and pushes root steps (`unmetCount == 0`).
+4. Each worker claims a step via `RunState.tryMarkRunning()`, runs each attempt in a dedicated daemon `Thread` bounded by `attemptThread.join(timeoutMillis)`, retries on failure/timeout inside the worker, and transitions the step cleanly along the 1-way FSM:
+   - `PENDING → RUNNING → SUCCEEDED | FAILED`
+   - `PENDING → SKIPPED`
+5. `RunState` never calls `ReadyQueue` or `RunListener` while holding its `synchronized` monitor lock (preventing circular lock-wait deadlocks).
+6. Once all steps reach a terminal state, `JobEngine` closes `ReadyQueue`, joins all worker threads in `finally`, saves the final `JobRun` via `RunDAO`, and prints the formatted report.
 
-### Defining and Running the Pipeline in Java
+---
 
-```java
-import dao.InMemoryRunDAO;
-import dao.RunDAO;
-import listener.ConsoleRunListener;
-import model.Job;
-import model.JobRun;
-import model.StepDefinition;
-import policy.AlphabeticalStrategy;
-import policy.FixedDelayRetryPolicy;
-import policy.SkipDependentsPolicy;
-import report.PlainTextReportFormatter;
-import service.JobEngine;
-import step.ComputeStep;
-import step.PrintStep;
+## 4. Major Modules & Team Ownership
 
-import java.util.Arrays;
-import java.util.Collections;
+| Package | Owner | Files | Key Classes & Responsibilities |
+| :--- | :--- | :---: | :--- |
+| `src/core/` | **Bhavishya** | 11 | `SteadyStateException` (5 checked exceptions), `Step`, `RunDAO`, `RunListener`, `StepDefinition`, `Job`, `StepStatus`, `StepRun`, `JobRun`, `RunEvent`, `DependencyGraph` (validation, Kahn's check, BFS). |
+| `src/steps/` | **Mayank** | 7 | `AbstractStep` (Template Method), `SleepStep`, `ComputeStep`, `FaultyStep`, `RetryPolicy` (`FixedDelay`, `ExponentialBackoff`), `FailurePolicy` (`SkipDependents`, `FailFast`), `SchedulingStrategy` (`Alphabetical`, `ShortestTimeoutFirst`). |
+| `src/engine/` | **Pranav** | 4 | `ReadyQueue` (Producer–Consumer), `RunState` (single monitor lock), `JobEngine` (`Thread` workers + daemon `AttemptRunner` timeout + retries), `RaceConditionDemo` (`UnsafeCounter` vs `SafeCounter`). |
+| `src/io/`, `src/app/`, `src/main/` | **Kritraj** | 7 | `InMemoryRunDAO`, `ConsoleRunListener`, `ReportFormatter`, `PlainTextReportFormatter`, `SampleJobs`, `ConsoleMenu`, `SteadyStateApplication`. |
+| `test/` | **All** | 2 | `PolicyCheck` (policy & comparator assertions), `EngineTest` (6 end-to-end suites + `EventLogListener` test spy + 10-run stress test). |
 
-Job windJob = new Job("wind-turbine-generation");
-windJob.addStep(new StepDefinition(
-        "read_wind_sensors", new PrintStep("read_wind_sensors", 400),
-        Collections.emptyList(), 2, 5));
-windJob.addStep(new StepDefinition(
-        "adjust_blade_pitch", new PrintStep("adjust_blade_pitch", 800),
-        Collections.singletonList("read_wind_sensors"), 2, 10));
-windJob.addStep(new StepDefinition(
-        "align_nacelle_yaw", new ComputeStep("align_nacelle_yaw", 12),
-        Collections.singletonList("read_wind_sensors"), 2, 10));
-windJob.addStep(new StepDefinition(
-        "engage_generator", new PrintStep("engage_generator", 600),
-        Arrays.asList("adjust_blade_pitch", "align_nacelle_yaw"), 1, 10));
-windJob.addStep(new StepDefinition(
-        "step_up_voltage", new PrintStep("step_up_voltage", 500),
-        Collections.singletonList("engage_generator"), 1, 10));
-windJob.addStep(new StepDefinition(
-        "sync_to_grid", new PrintStep("sync_to_grid", 400),
-        Collections.singletonList("step_up_voltage"), 1, 10));
+---
 
-RunDAO dao = new InMemoryRunDAO();
-JobEngine engine = new JobEngine(
-        3,
-        new FixedDelayRetryPolicy(500L),
-        new SkipDependentsPolicy(),
-        new AlphabeticalStrategy(),
-        dao);
-engine.addListener(new ConsoleRunListener());
+## 5. Course Concepts Demonstrated (`25CSE0202`)
 
-JobRun run = engine.execute(windJob);
-System.out.println(new PlainTextReportFormatter().format(run));
-```
+- **OOP Foundations:** Encapsulation, immutable blueprints, `AbstractStep` Template Method, runtime polymorphism, `Step`/`RunDAO`/`RunListener`/`ReportFormatter` interfaces, `toString()` overrides, `StringBuilder` table formatting, wrapper conversion (`Integer.parseInt`).
+- **Exception Handling:** Custom checked exception hierarchy (`SteadyStateException` → `InvalidJobException` → `CycleDetectedException`; `StepExecutionException`; `StepTimeoutException`) + defensive `IllegalArgumentException` checks.
+- **Collections Framework:** `LinkedHashMap` (ordered step/run storage), `ArrayList` (defensive copies), `HashMap` + `Queue`/`LinkedList` (Kahn's topological sort), `LinkedHashSet` (deduplication & BFS diamond-DAG safety), `PriorityQueue` + `Comparator` (`SchedulingStrategy`).
+- **Multithreading & Concurrency:** `Thread` & `Runnable`, `start()`, `sleep()`, `join()` & `join(timeoutMillis)`, `isAlive()`, `interrupt()`, `setDaemon(true)`, `synchronized` methods/blocks, `volatile` visibility, `wait()`/`notifyAll()` Producer–Consumer, deadlock-free single-lock discipline, and live `RaceConditionDemo`.
 
-## Core Capabilities
+---
 
-- **Pre-execution DAG validation**: Rejects empty jobs, duplicate step IDs, self-dependencies, missing references, and cycles before allocating threads. Cycle detection runs Kahn's topological sort in $O(V + E)$ time.
-- **Concurrent execution engine**: Uses a fixed-size `ExecutorService` worker pool, a dedicated `Dispatcher` thread, and a synchronized `ReadyQueue` backed by a `PriorityQueue` with `wait()` and `notifyAll()`.
-- **Single-lock state management**: `RunState` coordinates step transitions, remaining dependency counts, and terminal completion under one monitor lock to prevent race conditions and lock-ordering deadlocks.
-- **Guarded step lifecycle**: `StepStatus` and `StepRun` enforce legal state transitions (`PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, `SKIPPED`) and throw `IllegalStateException` on invalid moves.
-- **Non-blocking retries and timeouts**: A `ScheduledExecutorService` handles both retry backoff delays (`RetryTask`) and per-attempt timeout interrupts (`TimeoutWatchdog`).
-- **Pluggable policies and observers**: Scheduling order, retry backoff, failure propagation, persistence (`RunDAO`), live event logging (`RunListener`), and report rendering (`ReportFormatter`) are all programmed against interfaces.
-
-## Architecture
-
-SteadyState is organized into four dependency layers. The execution engine depends strictly on foundation interfaces and domain models, with concrete policies, storage, and listeners wired at startup in `SteadyStateApplication`.
-
-```mermaid
-flowchart TB
-    L4["Application & UI Layer (ui, main, dao, listener, report)<br/>Composition root, CLI menu, in-memory DAO, listeners, plain-text formatter"]
-    L3["Concurrency Engine (service, thread, demo)<br/>JobEngine, RunState, ReadyQueue, Dispatcher, StepTask, Watchdog, RetryTask"]
-    L2["Steps & Policies (step, policy)<br/>AbstractStep + concrete steps, retry, failure, and scheduling strategies"]
-    L1["Core Foundation (model, graph, exception, util + 7 interfaces)<br/>Domain entities, FSM enums, checked exceptions, DAG validation, ID generator"]
-
-    L4 --> L3
-    L4 --> L2
-    L4 --> L1
-    L3 --> L1
-    L2 --> L1
-
-    style L1 fill:#E3F2FD,stroke:#1565C0,color:#0D47A1
-    style L2 fill:#E8F5E9,stroke:#2E7D32,color:#1B5E20
-    style L3 fill:#FFF8E1,stroke:#EF6C00,color:#E65100
-    style L4 fill:#F3E5F5,stroke:#6A1B9A,color:#4A148C
-```
-
-### Package Overview
-
-| Package | Responsibility |
-| :--- | :--- |
-| `src/model` | Immutable workflow recipes (`Job`, `StepDefinition`, `StepResult`, `RunEvent`), mutable execution state (`JobRun`, `StepRun`), and lifecycle enums (`StepStatus`, `RunStatus`, `EventType`). |
-| `src/graph` | Forward and reverse DAG adjacency lists, breadth-first downstream traversal, Kahn's cycle detection, and pre-execution job validation. |
-| `src/exception` | Checked exception hierarchy rooted at `SteadyStateException` covering invalid jobs, cycles, execution errors, and timeouts. |
-| `src/step` | `Step` contract, `AbstractStep` template method timing wrapper, and sample step implementations (`PrintStep`, `ComputeStep`, `FaultyStep`, `SlowStep`). |
-| `src/policy` | Strategy interfaces and implementations for retry backoff, failure propagation, and ready-queue priority ordering. |
-| `src/service` | Core execution runtime (`JobEngine`, `RunState`, `ReadyQueue`). |
-| `src/thread` | Background worker and scheduler runnables (`Dispatcher`, `StepTask`, `TimeoutWatchdog`, `RetryTask`). |
-| `src/dao` | `RunDAO` persistence contract and synchronized `InMemoryRunDAO`. |
-| `src/listener` | `RunListener` observer interface with console and in-memory event log listeners. |
-| `src/report` | `ReportFormatter` contract, `RunSummary` aggregation, and aligned plain-text report output. |
-| `src/ui` & `src/main` | Built-in demo workflows, interactive console menu, and `SteadyStateApplication` entry point. |
-| `src/util` & `src/demo` | Thread-safe run ID generator and a 4-thread race condition demonstration comparing unsynchronized vs. synchronized counters. |
-| `test/` | Standalone verification checks (`PolicyCheck` and 20-run parallel `EngineStressCheck`). |
-
-## Getting Started
+## 6. Setup, Build & Execution (JDK 21 — Windows PowerShell)
 
 ### Prerequisites
+- JDK 17+ (verified on **JDK 21.0.10 LTS**)
 
-- JDK 8 or later (`javac` and `java` on `PATH`)
-
-### Compile
-
-**Linux / macOS / Git Bash:**
-
-```bash
-javac -d out $(find src test -name "*.java")
-```
-
-**Windows (PowerShell):**
-
+### Compile Everything (Production + Tests)
 ```powershell
-javac -d out (Get-ChildItem src, test -Recurse -Filter *.java).FullName
+Remove-Item -Recurse -Force out -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path out | Out-Null
+$sources = Get-ChildItem -Path src, test -Recurse -Filter *.java | Select-Object -ExpandProperty FullName
+javac -Xlint:all -Xlint:-serial -d out $sources
 ```
 
-### Run the Interactive CLI
+### Run Automated Verification Tests
+```powershell
+java -cp out PolicyCheck
+java -cp out EngineTest
+```
 
-```bash
+### Run the Interactive Console Application
+```powershell
 java -cp out main.SteadyStateApplication
 ```
 
-### Run Verification Checks
-
-```bash
-java -cp out policy.PolicyCheck
-java -cp out service.EngineStressCheck
-```
-
-## CLI Menu and Sample Output
-
-Running `SteadyStateApplication` starts an interactive menu with four built-in test pipelines, run history lookup, report viewing, and a multithreading race demo:
-
-```text
-=== STEADYSTATE ORCHESTRATOR (PHASE 1) ===
+Menu options:
 1. Run Cold-Chain Pipeline (Parallel DAG)
 2. Run Flaky Pipeline (Retries)
 3. Run Hanging Pipeline (Timeout & Skip)
@@ -187,25 +104,20 @@ Running `SteadyStateApplication` starts an interactive menu with four built-in t
 6. View Run Report
 7. Run Race Condition Demo
 8. Exit
-Choose:
-```
 
-Example report after executing a pipeline with a timed-out step:
+---
 
-```text
-==== REPORT: hanging-pipeline (RUN-3) ====
-STEP                 STATUS     ATTEMPTS  LAST ERROR
-prepare              SUCCEEDED  1         -
-slow_export          FAILED     2         slow_export timed out after 2s
-notify               SKIPPED    0         -
-Result: PARTIALLY_FAILED | succeeded 1, failed 1, skipped 1 | attempts 3 | 4820 ms
-```
+## 7. Test Evidence
 
-## Team Ownership
+Verified on JDK 21 (`javac -Xlint:all -Xlint:-serial` — **0 errors, 0 warnings**):
+- `PolicyCheck`: Verified `FixedDelay`, `ExponentialBackoff` (`500 → 1000 → 2000 → 4000 → 4000 ms`), `SkipDependents` vs `FailFast`, and `Alphabetical` vs `ShortestTimeoutFirst` sorting.
+- `EngineTest`: Passed all 6 automated suites — cycle/empty/self-loop/missing validation, parallel `cold-chain-pipeline` execution (`SUCCEEDED`), deterministic 3-attempt retry recovery, `hanging-pipeline` 2 s timeout (`StepTimeoutException`) + `notify` skipped (`PARTIALLY_FAILED`), `FailFast` cross-branch skipping, and a 10-run parallel stress test with clean JVM exit.
+- Interactive CLI smoke test verified Options 1, 4, 5, 6, invalid non-numeric input rejection, Option 7 (`UnsafeCounter` lost updates vs `SafeCounter = 100000`), and clean exit on Option 8.
 
-| Member | Role | Phase 1 Scope |
-| :--- | :--- | :--- |
-| **Bhavishya** | Lead A (Foundation & Graph) | Repository setup, 7 core interfaces, checked exceptions, domain models, FSM enums, graph validation, ID generator |
-| **Mayank** | Lead B (Steps & Policies) | `AbstractStep`, 4 step implementations, 6 retry/failure/scheduling policies, `PolicyCheck` |
-| **Pranav** | Lead C (Concurrency Engine) | `JobEngine`, `RunState`, `ReadyQueue`, 4 thread/runnable classes, race condition demo, `EngineStressCheck` |
-| **Kritraj** | Lead D (Storage, Reporting & UI) | `InMemoryRunDAO`, event listeners, summary and report formatter, built-in sample jobs, `ConsoleMenu`, `SteadyStateApplication` |
+---
+
+## 8. Known Limitations (Phase 1)
+
+- Run history is stored in memory (`InMemoryRunDAO`) and resets when the JVM exits (resolved by Phase 2 JDBC + CSV export).
+- In-worker retry backoff (`Thread.sleep(delay)`) holds one worker thread during the retry pause — chosen deliberately in Phase 1 to keep the `StepStatus` state machine strictly 1-way and race-free.
+- No mid-run crash resume yet (planned for Phase 2 via startup-only DB rehydration in `JobEngine.resume()`).
