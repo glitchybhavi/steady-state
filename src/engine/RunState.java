@@ -1,21 +1,26 @@
-package service;
+package engine;
 
-import graph.DependencyGraph;
-import model.JobRun;
-import model.RunStatus;
-import model.StepRun;
-import model.StepStatus;
-import policy.FailurePolicy;
+import core.DependencyGraph;
+import core.JobRun;
+import core.StepRun;
+import core.StepStatus;
+import steps.FailurePolicy;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * CLASS: RunState
+ * SYLLABUS TOPIC: Unit 3 Synchronized Monitor Lock & Guarded wait/notifyAll
+ * WHAT IS THIS CLASS?: Single-lock state coordinator for a running JobRun.
+ * DEADLOCK-FREE RULE: RunState never calls ReadyQueue or RunListener while
+ * holding its lock; it updates state and returns plain Lists for JobEngine.
+ */
 public class RunState {
     private final JobRun run;
     private final DependencyGraph graph;
     private final Map<String, Integer> unmetCount = new HashMap<>();
-    private int terminalCount = 0;
 
     public RunState(JobRun run, DependencyGraph graph) {
         this.run = run;
@@ -44,62 +49,49 @@ public class RunState {
         return true;
     }
 
+    public synchronized void recordRetryAttempt(String id, String error) {
+        run.getStepRun(id).recordRetryAttempt(error);
+    }
+
     public synchronized List<String> markSucceeded(String id) {
         run.getStepRun(id).markSucceeded();
-        terminalCount++;
-
         List<String> nowReady = new ArrayList<>();
         for (String dependent : graph.dependentsOf(id)) {
             int left = unmetCount.get(dependent) - 1;
             unmetCount.put(dependent, left);
-            if (left == 0
-                    && run.getStepRun(dependent).getStatus() == StepStatus.PENDING) {
+            if (left == 0 && run.getStepRun(dependent).getStatus() == StepStatus.PENDING) {
                 nowReady.add(dependent);
             }
         }
-
-        if (terminalCount == graph.size()) {
+        if (isFinished()) {
             notifyAll();
         }
         return nowReady;
     }
 
-    public synchronized int attemptsOf(String id) {
-        return run.getStepRun(id).getAttempts();
-    }
-
-    public synchronized void markRetryPending(String id, String error) {
-        run.getStepRun(id).markRetryPending(error);
-    }
-
-    public synchronized List<String> markFailed(
-            String id, String error, FailurePolicy policy) {
+    public synchronized List<String> markFailed(String id, String error, FailurePolicy policy) {
         run.getStepRun(id).markFailed(error);
-        terminalCount++;
-
         List<String> skipped = new ArrayList<>();
         for (String other : policy.chooseStepsToSkip(id, graph)) {
             StepRun stepRun = run.getStepRun(other);
             if (stepRun.getStatus() == StepStatus.PENDING) {
                 stepRun.markSkipped();
-                terminalCount++;
                 skipped.add(other);
             }
         }
-
-        if (terminalCount == graph.size()) {
+        if (isFinished()) {
             notifyAll();
         }
         return skipped;
     }
 
     public synchronized void awaitFinished() throws InterruptedException {
-        while (terminalCount < graph.size()) {
+        while (!isFinished()) {
             wait();
         }
     }
 
-    public synchronized RunStatus computeFinalStatus() {
+    public synchronized JobRun.Status computeFinalStatus() {
         int succeeded = 0;
         for (StepRun stepRun : run.getStepRuns()) {
             if (stepRun.getStatus() == StepStatus.SUCCEEDED) {
@@ -107,12 +99,20 @@ public class RunState {
             }
         }
         if (succeeded == graph.size()) {
-            return RunStatus.SUCCEEDED;
+            return JobRun.Status.SUCCEEDED;
         }
         if (succeeded == 0) {
-            return RunStatus.FAILED;
+            return JobRun.Status.FAILED;
         }
-        return RunStatus.PARTIALLY_FAILED;
+        return JobRun.Status.PARTIALLY_FAILED;
+    }
+
+    private boolean isFinished() {
+        for (StepRun stepRun : run.getStepRuns()) {
+            if (!stepRun.getStatus().isTerminal()) {
+                return false;
+            }
+        }
+        return true;
     }
 }
-
