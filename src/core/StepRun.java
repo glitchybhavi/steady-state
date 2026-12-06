@@ -2,11 +2,10 @@ package core;
 
 /**
  * CLASS: StepRun
- * SYLLABUS TOPIC: Unit 1 - Encapsulation, Guarded State Machine & toString()
- * WHAT IS THIS CLASS?: Live execution record of one step inside a JobRun.
- * NOTE FOR PHASE 2: Runtime transitions stay strictly one-way (no RUNNING -> PENDING).
- * Crash recovery (JobEngine.resume) will rehydrate persisted RUNNING rows back to
- * PENDING at startup before worker threads begin.
+ * SYLLABUS TOPIC: Unit 1, 3 & 4 - Synchronized State Machine & DB Rehydration
+ * WHAT IS THIS CLASS?: Execution record of one step inside a JobRun. Runtime transitions
+ * stay strictly one-way via StepStatus.canMoveTo(); crash recovery uses the startup-only
+ * resetCrashedToPending() method after loading rows from persistence via fromDatabase().
  */
 public class StepRun {
     private final String stepId;
@@ -20,6 +19,27 @@ public class StepRun {
         this.stepId = stepId;
     }
 
+    private StepRun(String stepId, StepStatus status, int attempts,
+            long startedAt, long endedAt, String lastError) {
+        this.stepId = stepId;
+        this.status = status;
+        this.attempts = attempts;
+        this.startedAt = startedAt;
+        this.endedAt = endedAt;
+        this.lastError = lastError;
+    }
+
+    public static StepRun fromDatabase(String stepId, StepStatus status, int attempts,
+            long startedAt, long endedAt, String lastError) {
+        return new StepRun(stepId, status, attempts, startedAt, endedAt, lastError);
+    }
+
+    public synchronized void resetCrashedToPending() {
+        if (status == StepStatus.RUNNING) {
+            status = StepStatus.PENDING;
+        }
+    }
+
     private void moveTo(StepStatus next) {
         if (!status.canMoveTo(next)) {
             throw new IllegalArgumentException(
@@ -28,29 +48,29 @@ public class StepRun {
         status = next;
     }
 
-    public void markStarted() {
+    public synchronized void markStarted() {
         moveTo(StepStatus.RUNNING);
         attempts = 1;
         startedAt = System.currentTimeMillis();
     }
 
-    public void recordRetryAttempt(String error) {
+    public synchronized void recordRetryAttempt(String error) {
         lastError = error;
         attempts++;
     }
 
-    public void markSucceeded() {
+    public synchronized void markSucceeded() {
         moveTo(StepStatus.SUCCEEDED);
         endedAt = System.currentTimeMillis();
     }
 
-    public void markFailed(String error) {
+    public synchronized void markFailed(String error) {
         moveTo(StepStatus.FAILED);
         lastError = error;
         endedAt = System.currentTimeMillis();
     }
 
-    public void markSkipped() {
+    public synchronized void markSkipped() {
         moveTo(StepStatus.SKIPPED);
         endedAt = System.currentTimeMillis();
     }
@@ -59,28 +79,28 @@ public class StepRun {
         return stepId;
     }
 
-    public StepStatus getStatus() {
+    public synchronized StepStatus getStatus() {
         return status;
     }
 
-    public int getAttempts() {
+    public synchronized int getAttempts() {
         return attempts;
     }
 
-    public long getStartedAt() {
+    public synchronized long getStartedAt() {
         return startedAt;
     }
 
-    public long getEndedAt() {
+    public synchronized long getEndedAt() {
         return endedAt;
     }
 
-    public String getLastError() {
+    public synchronized String getLastError() {
         return lastError;
     }
 
     @Override
-    public String toString() {
+    public synchronized String toString() {
         return stepId + " [" + status + ", attempts=" + attempts + "]";
     }
 }
