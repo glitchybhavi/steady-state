@@ -91,11 +91,13 @@ public class DependencyGraph {
     }
 
     public List<String> dependenciesOf(String id) {
-        return new ArrayList<>(dependencies.get(id));
+        List<String> list = dependencies.get(id);
+        return (list == null) ? new ArrayList<>() : new ArrayList<>(list);
     }
 
     public List<String> dependentsOf(String id) {
-        return new ArrayList<>(dependents.get(id));
+        List<String> list = dependents.get(id);
+        return (list == null) ? new ArrayList<>() : new ArrayList<>(list);
     }
 
     public Set<String> allSteps() {
@@ -108,12 +110,19 @@ public class DependencyGraph {
 
     public Set<String> transitiveDependentsOf(String id) {
         Set<String> found = new LinkedHashSet<>();
+        if (id == null || !dependents.containsKey(id)) {
+            return found;
+        }
         Queue<String> toVisit = new LinkedList<>();
         toVisit.add(id);
 
         while (!toVisit.isEmpty()) {
             String current = toVisit.poll();
-            for (String next : dependents.get(current)) {
+            List<String> children = dependents.get(current);
+            if (children == null) {
+                continue;
+            }
+            for (String next : children) {
                 if (found.add(next)) {
                     toVisit.add(next);
                 }

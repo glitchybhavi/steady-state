@@ -4,13 +4,10 @@ import java.util.List;
 
 /**
  * INTERFACE: RunDAO
- * SYLLABUS TOPIC: Unit 1 & 4 - Data Access Object Contract
- * WHAT IS THIS CLASS?: Abstracts JobRun storage so Phase 2 can plug in MySQL JDBC.
+ * SYLLABUS TOPIC: Unit 1, 4 & 5 - Data Access Object & Generic Repository
+ * WHAT IS THIS CLASS?: Run persistence contract extending generic Repository<JobRun>
+ * with job-name filtering so both InMemoryRunDAO and JdbcRunDAO share one API.
  */
-public interface RunDAO {
-    void save(JobRun run);
-
-    JobRun findById(String runId);
-
-    List<JobRun> findAll();
+public interface RunDAO extends Repository<JobRun> {
+    List<JobRun> findByJobName(String jobName);
 }
