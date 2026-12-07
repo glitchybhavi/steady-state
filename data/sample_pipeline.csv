@@ -1,0 +1,6 @@
+# step_id,type,param,retries,timeout_sec,depends_on
+ingest_sensors,SLEEP,200,1,5,
+clean_metrics,SLEEP,250,1,5,ingest_sensors
+calc_factorial,COMPUTE,12,1,5,ingest_sensors
+verify_node,FAULTY,0.0,2,5,clean_metrics;calc_factorial
+publish_summary,SLEEP,150,1,5,verify_node
