@@ -12,9 +12,9 @@ import java.util.Map;
 
 /**
  * CLASS: RunState
- * SYLLABUS TOPIC: Unit 3 Synchronized Monitor Lock & Guarded wait/notifyAll
- * WHAT IS THIS CLASS?: Single-lock state coordinator for a running JobRun.
- * DEADLOCK-FREE RULE: RunState never calls ReadyQueue or RunListener while
+ * SYLLABUS TOPIC: Unit 3 - Synchronized Monitor Lock & Guarded wait/notifyAll
+ * WHAT IS THIS CLASS?: Single-lock state coordinator for a running or resumed JobRun.
+ * DEADLOCK-FREE RULE: RunState never calls ReadyQueue, RunDAO, or RunListener while
  * holding its lock; it updates state and returns plain Lists for JobEngine.
  */
 public class RunState {
@@ -26,14 +26,23 @@ public class RunState {
         this.run = run;
         this.graph = graph;
         for (String id : graph.allSteps()) {
-            unmetCount.put(id, graph.dependenciesOf(id).size());
+            int unmet = 0;
+            for (String dep : graph.dependenciesOf(id)) {
+                StepRun depRun = run.getStepRun(dep);
+                if (depRun == null || depRun.getStatus() != StepStatus.SUCCEEDED) {
+                    unmet++;
+                }
+            }
+            unmetCount.put(id, unmet);
         }
     }
 
     public synchronized List<String> initialReadySteps() {
         List<String> ready = new ArrayList<>();
         for (String id : graph.allSteps()) {
-            if (unmetCount.get(id) == 0) {
+            StepRun sr = run.getStepRun(id);
+            if (unmetCount.get(id) == 0 && sr != null
+                    && sr.getStatus() == StepStatus.PENDING) {
                 ready.add(id);
             }
         }
@@ -42,7 +51,7 @@ public class RunState {
 
     public synchronized boolean tryMarkRunning(String id) {
         StepRun stepRun = run.getStepRun(id);
-        if (stepRun.getStatus() != StepStatus.PENDING) {
+        if (stepRun == null || stepRun.getStatus() != StepStatus.PENDING) {
             return false;
         }
         stepRun.markStarted();
@@ -55,6 +64,7 @@ public class RunState {
 
     public synchronized List<String> markSucceeded(String id) {
         run.getStepRun(id).markSucceeded();
+
         List<String> nowReady = new ArrayList<>();
         for (String dependent : graph.dependentsOf(id)) {
             int left = unmetCount.get(dependent) - 1;
@@ -63,56 +73,45 @@ public class RunState {
                 nowReady.add(dependent);
             }
         }
-        if (isFinished()) {
+
+        if (isAllTerminal()) {
             notifyAll();
         }
         return nowReady;
     }
 
-    public synchronized List<String> markFailed(String id, String error, FailurePolicy policy) {
+    public synchronized List<String> markFailedAndSkip(
+            String id, String error, FailurePolicy policy) {
         run.getStepRun(id).markFailed(error);
+
         List<String> skipped = new ArrayList<>();
-        for (String other : policy.chooseStepsToSkip(id, graph)) {
-            StepRun stepRun = run.getStepRun(other);
-            if (stepRun.getStatus() == StepStatus.PENDING) {
+        for (String target : policy.chooseStepsToSkip(id, graph)) {
+            StepRun stepRun = run.getStepRun(target);
+            if (stepRun != null && stepRun.getStatus() == StepStatus.PENDING) {
                 stepRun.markSkipped();
-                skipped.add(other);
+                skipped.add(target);
             }
         }
-        if (isFinished()) {
+
+        if (isAllTerminal()) {
             notifyAll();
         }
         return skipped;
     }
 
-    public synchronized void awaitFinished() throws InterruptedException {
-        while (!isFinished()) {
-            wait();
-        }
-    }
-
-    public synchronized JobRun.Status computeFinalStatus() {
-        int succeeded = 0;
-        for (StepRun stepRun : run.getStepRuns()) {
-            if (stepRun.getStatus() == StepStatus.SUCCEEDED) {
-                succeeded++;
-            }
-        }
-        if (succeeded == graph.size()) {
-            return JobRun.Status.SUCCEEDED;
-        }
-        if (succeeded == 0) {
-            return JobRun.Status.FAILED;
-        }
-        return JobRun.Status.PARTIALLY_FAILED;
-    }
-
-    private boolean isFinished() {
-        for (StepRun stepRun : run.getStepRuns()) {
-            if (!stepRun.getStatus().isTerminal()) {
+    public synchronized boolean isAllTerminal() {
+        for (String id : graph.allSteps()) {
+            StepRun stepRun = run.getStepRun(id);
+            if (stepRun == null || !stepRun.getStatus().isTerminal()) {
                 return false;
             }
         }
         return true;
+    }
+
+    public synchronized void awaitFinished() throws InterruptedException {
+        while (!isAllTerminal()) {
+            wait();
+        }
     }
 }
