@@ -10,6 +10,8 @@ import core.SteadyStateException.InvalidJobException;
 import core.SteadyStateException.StepTimeoutException;
 import core.Step;
 import core.StepDefinition;
+import core.StepRun;
+import core.StepStatus;
 import steps.FailurePolicy;
 import steps.RetryPolicy;
 import steps.SchedulingStrategy;
@@ -18,11 +20,10 @@ import java.util.List;
 
 /**
  * CLASS: JobEngine
- * SYLLABUS TOPIC: Unit 3 Multithreading (Thread, Runnable, join, interrupt,
- * daemon threads, volatile, synchronized, wait/notifyAll)
+ * SYLLABUS TOPIC: Unit 3 - Multithreading & Lock-Free Mid-Run Checkpoints
  * WHAT IS THIS CLASS?: Validates and executes a Job DAG across worker threads
- * with per-attempt join(timeout) deadlines, in-worker retry backoff, and
- * graph-aware failure propagation.
+ * with per-attempt join(timeout) deadlines, in-worker retry backoff,
+ * graph-aware failure propagation, and incremental persistence outside RunState locks.
  */
 public class JobEngine {
     private final int workerCount;
@@ -51,77 +52,93 @@ public class JobEngine {
         }
     }
 
-    public JobRun execute(Job job) throws InvalidJobException, InterruptedException {
-        DependencyGraph graph = DependencyGraph.from(job);
-        JobRun run = new JobRun(JobRun.nextRunId(), job);
-        RunState state = new RunState(run, graph);
-        ReadyQueue queue = new ReadyQueue(schedulingStrategy);
-
-        run.markStarted();
-        fire(RunEvent.Type.RUN_STARTED, "-",
-                run.getRunId() + " started, policy: " + failurePolicy.getName());
-
-        Thread[] workers = new Thread[workerCount];
-        for (int i = 0; i < workerCount; i++) {
-            workers[i] = new Thread(new StepWorker(job, state, queue), "worker-" + (i + 1));
-            workers[i].start();
-        }
-
-        try {
-            for (String id : state.initialReadySteps()) {
-                queue.put(job.getStep(id));
-            }
-            state.awaitFinished();
-        } catch (InterruptedException e) {
-            for (Thread worker : workers) {
-                worker.interrupt();
-            }
-            throw e;
-        } finally {
-            queue.close();
-            boolean joinInterrupted = false;
-            for (Thread worker : workers) {
-                while (worker.isAlive()) {
-                    try {
-                        worker.join();
-                    } catch (InterruptedException e) {
-                        joinInterrupted = true;
-                        worker.interrupt();
-                    }
-                }
-            }
-            if (joinInterrupted) {
-                Thread.currentThread().interrupt();
-            }
-        }
-
-        run.finish(state.computeFinalStatus());
-        dao.save(run);
-        fire(RunEvent.Type.RUN_FINISHED, "-",
-                run.getRunId() + " ended as " + run.getStatus());
-        return run;
-    }
-
-    private void fire(RunEvent.Type type, String stepId, String message) {
-        RunEvent event = new RunEvent(type, stepId, message);
+    private void emit(RunEvent.Type type, String stepId, String message) {
         List<RunListener> snapshot;
         synchronized (this) {
             snapshot = new ArrayList<>(listeners);
         }
+        RunEvent event = new RunEvent(type, stepId, message);
         for (RunListener listener : snapshot) {
             listener.onEvent(event);
         }
     }
 
-    private String runAttemptWithTimeout(StepDefinition def, int attempt) throws Exception {
+    public JobRun execute(Job job) throws InvalidJobException, InterruptedException {
+        DependencyGraph graph = DependencyGraph.from(job);
+        JobRun run = new JobRun(JobRun.nextRunId(), job);
+        run.markStarted();
+        dao.save(run);
+
+        emit(RunEvent.Type.RUN_STARTED, "-",
+                "Starting " + run.getJobName() + " (" + run.getRunId() + ")");
+
+        RunState state = new RunState(run, graph);
+        ReadyQueue readyQueue = new ReadyQueue(schedulingStrategy);
+
+        Thread[] workers = new Thread[workerCount];
+        for (int i = 0; i < workerCount; i++) {
+            workers[i] = new Thread(
+                    new StepWorker(job, run, state, readyQueue),
+                    "Worker-" + (i + 1));
+            workers[i].start();
+        }
+
+        try {
+            for (String id : state.initialReadySteps()) {
+                readyQueue.put(job.getStep(id));
+            }
+            state.awaitFinished();
+        } finally {
+            readyQueue.close();
+            for (int i = 0; i < workers.length; i++) {
+                if (workers[i] != null) {
+                    try {
+                        workers[i].join(2000L);
+                        if (workers[i].isAlive()) {
+                            workers[i].interrupt();
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        }
+
+        JobRun.Status finalStatus = computeFinalStatus(run);
+        run.finish(finalStatus);
+        dao.save(run);
+        emit(RunEvent.Type.RUN_FINISHED, "-",
+                "Finished " + run.getRunId() + " with status " + finalStatus);
+        return run;
+    }
+
+    private JobRun.Status computeFinalStatus(JobRun run) {
+        int succeeded = 0;
+        int failedOrSkipped = 0;
+        for (StepRun sr : run.getStepRuns()) {
+            if (sr.getStatus() == StepStatus.SUCCEEDED) {
+                succeeded++;
+            } else {
+                failedOrSkipped++;
+            }
+        }
+        if (failedOrSkipped == 0) {
+            return JobRun.Status.SUCCEEDED;
+        }
+        if (succeeded > 0) {
+            return JobRun.Status.PARTIALLY_FAILED;
+        }
+        return JobRun.Status.FAILED;
+    }
+
+    private String executeSingleAttempt(StepDefinition def, int attempt) throws Exception {
         AttemptRunner runner = new AttemptRunner(def.getTask());
         Thread attemptThread = new Thread(runner, def.getId() + "-attempt-" + attempt);
         attemptThread.setDaemon(true);
         attemptThread.start();
 
-        long timeoutMillis = def.getTimeoutSeconds() * 1000L;
         try {
-            attemptThread.join(timeoutMillis);
+            attemptThread.join(def.getTimeoutSeconds() * 1000L);
         } catch (InterruptedException e) {
             attemptThread.interrupt();
             throw e;
@@ -129,123 +146,140 @@ public class JobEngine {
 
         if (attemptThread.isAlive()) {
             attemptThread.interrupt();
+            attemptThread.join(500L);
             throw new StepTimeoutException(
-                    def.getId() + " timed out after " + def.getTimeoutSeconds() + "s");
+                    "timed out after " + def.getTimeoutSeconds() + "s");
         }
-
-        Throwable failure = runner.getFailure();
-        if (failure != null) {
-            if (failure instanceof InterruptedException) {
-                String msg = (failure.getMessage() != null)
-                        ? failure.getMessage()
-                        : "step interrupted";
-                throw new Exception(msg, failure);
-            }
-            if (failure instanceof Exception) {
-                throw (Exception) failure;
-            }
-            throw new Exception(failure.toString(), failure);
+        if (runner.error != null) {
+            throw runner.error;
         }
-
-        String output = runner.getOutput();
-        return (output != null) ? output : (def.getId() + " completed");
+        return runner.output;
     }
 
+    /**
+     * Consumer worker thread pulling ready steps from ReadyQueue.
+     */
     private class StepWorker implements Runnable {
         private final Job job;
+        private final JobRun run;
         private final RunState state;
-        private final ReadyQueue queue;
+        private final ReadyQueue readyQueue;
 
-        StepWorker(Job job, RunState state, ReadyQueue queue) {
+        StepWorker(Job job, JobRun run, RunState state, ReadyQueue readyQueue) {
             this.job = job;
+            this.run = run;
             this.state = state;
-            this.queue = queue;
+            this.readyQueue = readyQueue;
         }
 
         @Override
         public void run() {
             try {
-                StepDefinition def;
-                while ((def = queue.take()) != null) {
-                    if (!state.tryMarkRunning(def.getId())) {
-                        continue;
+                while (true) {
+                    StepDefinition def = readyQueue.take();
+                    if (def == null) {
+                        break;
                     }
-                    executeStep(def);
+                    runStepWithRetries(def);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
 
-        private void executeStep(StepDefinition def) throws InterruptedException {
-            String id = def.getId();
+        private void runStepWithRetries(StepDefinition def) {
+            if (!state.tryMarkRunning(def.getId())) {
+                return;
+            }
+            dao.save(run);
+            emit(RunEvent.Type.STEP_STARTED, def.getId(),
+                    "started on " + Thread.currentThread().getName());
+
             int attempt = 1;
-            while (true) {
-                fire(RunEvent.Type.STEP_STARTED, id,
-                        "attempt " + attempt + " on " + Thread.currentThread().getName());
-                try {
-                    String output = runAttemptWithTimeout(def, attempt);
-                    List<String> nowReady = state.markSucceeded(id);
-                    fire(RunEvent.Type.STEP_SUCCEEDED, id, output);
-                    for (String nextId : nowReady) {
-                        queue.put(job.getStep(nextId));
-                    }
-                    return;
-                } catch (InterruptedException e) {
-                    throw e;
-                } catch (Exception e) {
-                    String reason = (e.getMessage() != null && !e.getMessage().isEmpty())
-                            ? e.getMessage()
-                            : e.getClass().getSimpleName();
-                    if (retryPolicy.shouldRetry(attempt, def.getMaxRetries())) {
-                        long delay = retryPolicy.delayMillis(attempt);
-                        fire(RunEvent.Type.STEP_RETRY_SCHEDULED, id,
-                                "attempt " + attempt + " failed (" + reason
-                                        + "), retry in " + delay + " ms");
-                        if (delay > 0L) {
-                            Thread.sleep(delay);
-                        }
-                        state.recordRetryAttempt(id, reason);
-                        attempt++;
-                    } else {
-                        List<String> skipped = state.markFailed(id, reason, failurePolicy);
-                        fire(RunEvent.Type.STEP_FAILED, id,
-                                reason + " after " + attempt + " attempt(s)");
-                        for (String skippedId : skipped) {
-                            fire(RunEvent.Type.STEP_SKIPPED, skippedId,
-                                    "skipped because " + id + " failed");
+            String lastError = "unknown failure";
+            boolean settled = false;
+
+            try {
+                while (true) {
+                    try {
+                        String output = executeSingleAttempt(def, attempt);
+                        List<String> unlocked = state.markSucceeded(def.getId());
+                        settled = true;
+                        dao.save(run);
+                        emit(RunEvent.Type.STEP_SUCCEEDED, def.getId(), output);
+                        for (String nextId : unlocked) {
+                            readyQueue.put(job.getStep(nextId));
                         }
                         return;
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        lastError = "interrupted while running";
+                        break;
+                    } catch (Exception e) {
+                        lastError = (e.getMessage() != null)
+                                ? e.getMessage() : e.getClass().getSimpleName();
+                    }
+
+                    if (!retryPolicy.shouldRetry(attempt, def.getMaxRetries())) {
+                        break;
+                    }
+                    long delay = retryPolicy.delayMillis(attempt);
+                    state.recordRetryAttempt(def.getId(), lastError);
+                    emit(RunEvent.Type.STEP_RETRY_SCHEDULED, def.getId(),
+                            "retry " + attempt + " in " + delay + " ms (" + lastError + ")");
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        lastError = "interrupted during retry backoff";
+                        break;
+                    }
+                    attempt++;
+                }
+
+                List<String> skipped = state.markFailedAndSkip(
+                        def.getId(), lastError, failurePolicy);
+                settled = true;
+                dao.save(run);
+                emit(RunEvent.Type.STEP_FAILED, def.getId(), lastError);
+                for (String skippedId : skipped) {
+                    emit(RunEvent.Type.STEP_SKIPPED, skippedId,
+                            "skipped because " + def.getId() + " failed");
+                }
+            } finally {
+                if (!settled) {
+                    List<String> skipped = state.markFailedAndSkip(
+                            def.getId(), "unexpected error", failurePolicy);
+                    dao.save(run);
+                    emit(RunEvent.Type.STEP_FAILED, def.getId(), "unexpected error");
+                    for (String skippedId : skipped) {
+                        emit(RunEvent.Type.STEP_SKIPPED, skippedId,
+                                "skipped because " + def.getId() + " failed");
                     }
                 }
             }
         }
     }
 
+    /**
+     * Runs a single step attempt inside its own dedicated daemon thread.
+     */
     private static class AttemptRunner implements Runnable {
-        private final Step step;
-        private volatile String output;
-        private volatile Throwable failure;
+        private final Step task;
+        private volatile String output = null;
+        private volatile Exception error = null;
 
-        AttemptRunner(Step step) {
-            this.step = step;
+        AttemptRunner(Step task) {
+            this.task = task;
         }
 
         @Override
         public void run() {
             try {
-                output = step.execute();
-            } catch (Throwable t) {
-                failure = t;
+                output = task.execute();
+            } catch (Exception e) {
+                error = e;
             }
-        }
-
-        String getOutput() {
-            return output;
-        }
-
-        Throwable getFailure() {
-            return failure;
         }
     }
 }
