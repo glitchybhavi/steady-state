@@ -20,9 +20,9 @@ import java.util.List;
 
 /**
  * CLASS: JobEngine
- * SYLLABUS TOPIC: Unit 3 - Multithreading & Lock-Free Mid-Run Checkpoints
- * WHAT IS THIS CLASS?: Validates and executes a Job DAG across worker threads
- * with per-attempt join(timeout) deadlines, in-worker retry backoff,
+ * SYLLABUS TOPIC: Unit 3 - Multithreading, Crash Recovery & Lock-Free Checkpoints
+ * WHAT IS THIS CLASS?: Validates and executes (or resumes) a Job DAG across worker
+ * threads with per-attempt join(timeout) deadlines, in-worker retry backoff,
  * graph-aware failure propagation, and incremental persistence outside RunState locks.
  */
 public class JobEngine {
@@ -66,6 +66,44 @@ public class JobEngine {
     public JobRun execute(Job job) throws InvalidJobException, InterruptedException {
         DependencyGraph graph = DependencyGraph.from(job);
         JobRun run = new JobRun(JobRun.nextRunId(), job);
+        return executeRun(job, run, graph);
+    }
+
+    public JobRun resume(JobRun crashedRun, Job job)
+            throws InvalidJobException, InterruptedException {
+        if (crashedRun == null) {
+            throw new InvalidJobException("crashedRun cannot be null");
+        }
+        DependencyGraph graph = DependencyGraph.from(job);
+
+        for (String stepId : graph.allSteps()) {
+            if (crashedRun.getStepRun(stepId) == null) {
+                throw new InvalidJobException(
+                        "Cannot resume " + crashedRun.getRunId()
+                                + ": missing step '" + stepId + "' in job blueprint");
+            }
+        }
+
+        for (StepRun stepRun : crashedRun.getStepRuns()) {
+            stepRun.resetCrashedToPending();
+        }
+        for (StepRun stepRun : crashedRun.getStepRuns()) {
+            if (stepRun.getStatus() == StepStatus.FAILED) {
+                for (String toSkip : failurePolicy.chooseStepsToSkip(
+                        stepRun.getStepId(), graph)) {
+                    StepRun dependent = crashedRun.getStepRun(toSkip);
+                    if (dependent != null
+                            && dependent.getStatus() == StepStatus.PENDING) {
+                        dependent.markSkipped();
+                    }
+                }
+            }
+        }
+        return executeRun(job, crashedRun, graph);
+    }
+
+    private JobRun executeRun(Job job, JobRun run, DependencyGraph graph)
+            throws InterruptedException {
         run.markStarted();
         dao.save(run);
 
