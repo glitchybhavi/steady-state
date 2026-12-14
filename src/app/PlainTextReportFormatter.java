@@ -5,7 +5,7 @@ import core.StepRun;
 
 /**
  * CLASS: PlainTextReportFormatter
- * SYLLABUS TOPIC: Unit 1 StringBuilder Report Formatting & Aggregation
+ * SYLLABUS TOPIC: Unit 1 - StringBuilder Report Formatting & Aggregation
  * WHAT IS THIS CLASS?: Summarizes a JobRun and renders an aligned console table.
  */
 public class PlainTextReportFormatter implements ReportFormatter {
@@ -30,14 +30,15 @@ public class PlainTextReportFormatter implements ReportFormatter {
     public String format(JobRun run) {
         Summary summary = summarize(run);
         StringBuilder sb = new StringBuilder();
-        sb.append("==== REPORT: ").append(run.getJob().getName())
+        sb.append("==== REPORT: ").append(run.getJobName())
                 .append(" (").append(run.getRunId()).append(") ====\n");
         sb.append(padRight("STEP", 20))
                 .append(padRight("STATUS", 12))
                 .append(padRight("ATTEMPTS", 10))
                 .append("LAST ERROR\n");
         for (StepRun stepRun : run.getStepRuns()) {
-            String error = (stepRun.getLastError() == null) ? "-" : stepRun.getLastError();
+            String error = (stepRun.getLastError() == null)
+                    ? "-" : stepRun.getLastError();
             sb.append(padRight(stepRun.getStepId(), 20))
                     .append(padRight(stepRun.getStatus().toString(), 12))
                     .append(padRight(String.valueOf(stepRun.getAttempts()), 10))
@@ -48,7 +49,7 @@ public class PlainTextReportFormatter implements ReportFormatter {
                 .append(", failed ").append(summary.failed)
                 .append(", skipped ").append(summary.skipped)
                 .append(" | attempts ").append(summary.totalAttempts)
-                .append(" | ").append(summary.durationMillis).append("ms");
+                .append(" | ").append(summary.durationMillis).append(" ms");
         return sb.toString();
     }
 
@@ -73,8 +74,9 @@ public class PlainTextReportFormatter implements ReportFormatter {
                     break;
             }
         }
-        return new Summary(ok, bad, skip, attempts,
-                run.getEndedAt() - run.getStartedAt());
+        long duration = (run.getEndedAt() >= run.getStartedAt() && run.getStartedAt() > 0L)
+                ? (run.getEndedAt() - run.getStartedAt()) : 0L;
+        return new Summary(ok, bad, skip, attempts, duration);
     }
 
     private String padRight(String text, int width) {
