@@ -5,14 +5,8 @@
 </p>
 
 <p align="center">
-  <img alt="Core Java SE 8+" src="https://img.shields.io/badge/Core%20Java-SE%208%2B%20%7C%20JDK%2021-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white">
-  <img alt="MySQL via JDBC" src="https://img.shields.io/badge/MySQL-via%20JDBC-4479A1?style=for-the-badge&logo=mysql&logoColor=white">
-  <img alt="Multithreaded" src="https://img.shields.io/badge/Multithreaded-DAG%20Runner-00599C?style=for-the-badge">
-  <img alt="Streams API" src="https://img.shields.io/badge/Java-Streams%20API-5382A1?style=for-the-badge">
-  <img alt="CSV import and export" src="https://img.shields.io/badge/CSV-Import%20%26%20Export-2EA44F?style=for-the-badge">
-  <img alt="No frameworks" src="https://img.shields.io/badge/Frameworks-None-475569?style=for-the-badge">
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-3%20suites-success?style=for-the-badge">
-  <img alt="Platforms" src="https://img.shields.io/badge/Runs%20on-macOS%20%7C%20Linux%20%7C%20Windows-1F2937?style=for-the-badge">
+  <img alt="Java SE 8+" src="https://img.shields.io/badge/Java-SE%208%2B-ED8B00?style=flat-square&logo=openjdk&logoColor=white">
+  <img alt="MySQL 8+" src="https://img.shields.io/badge/MySQL-8%2B-4479A1?style=flat-square&logo=mysql&logoColor=white">
 </p>
 
 ---
@@ -464,3 +458,14 @@ This is not an error. It tells you that `config/database.properties` is missing,
 
 **`Line X: expected 6 CSV columns, found N`**
 A line in your pipeline file does not have exactly six comma-separated fields. The message includes the line number. Look for a missing or extra comma, and remember that a step with no prerequisites still needs its trailing comma, so that the last column exists and is empty.
+
+---
+
+## Team contributions
+
+| Member | Focus Area | Files Owned | Final Contributions |
+|---|---|---|---|
+| **Bhavishya Grover** | Core Domain Model, DAG Validation, Generics & CSV I/O | `src/core/` (all 12 files: `DependencyGraph.java`, `Job.java`, `JobRun.java`, `Repository.java`, `RunDAO.java`, `RunEvent.java`, `RunListener.java`, `SteadyStateException.java`, `Step.java`, `StepDefinition.java`, `StepRun.java`, `StepStatus.java`), `src/io/CsvJobLoader.java`, `src/io/CsvReportExporter.java`, `data/sample_pipeline.csv`, `config/.env.example`, `README.md` | Built zero-dependency domain models and one-way step state machine (`StepStatus`, `StepRun`, `JobRun` with DB rehydration and ID counter sync), Kahn's cycle check and BFS traversal (`DependencyGraph`), checked exception hierarchy, generic `Repository<T>` + `RunDAO`, validated CSV pipeline loader, RFC-4180 CSV report exporter, and project documentation. |
+| **Pranav** | Execution Engine, Concurrency & Crash Recovery | `src/engine/` (all 4 files: `JobEngine.java`, `RunState.java`, `ReadyQueue.java`, `RaceConditionDemo.java`), `test/EngineTest.java` | Built the producer-consumer `ReadyQueue` (`PriorityQueue` with `wait()`/`notifyAll()`), single-lock `RunState` coordinator with live `isAllTerminal()`, `JobEngine` worker pool with per-attempt daemon timeout threads, retry backoff, lock-free mid-run persistence checkpoints, startup `resume()` crash recovery with blueprint guard, `RaceConditionDemo`, and `EngineTest` (7 end-to-end suites). |
+| **Kritraj Sachdeva** | MySQL JDBC Persistence, Reports, CLI & Wiring | `sql/schema.sql`, `lib/mysql-connector-j-9.7.0.jar`, `.vscode/settings.json`, `src/io/DBConnection.java`, `src/io/JdbcRunDAO.java`, `src/io/InMemoryRunDAO.java`, `src/app/ConsoleMenu.java`, `src/app/ConsoleRunListener.java`, `src/app/PlainTextReportFormatter.java`, `src/app/ReportFormatter.java`, `src/app/SampleJobs.java`, `src/main/SteadyStateApplication.java` | Designed the normalized MySQL schema (`job_runs` and `step_runs` with `ON DELETE CASCADE`), `DBConnection` config loader with `DatabaseMetaData`, transactional `JdbcRunDAO` (`PreparedStatement`, `ResultSetMetaData`, 500-char error guard, rollback logging), thread-safe `InMemoryRunDAO` CRUD fallback, live `ConsoleRunListener`, aligned `PlainTextReportFormatter`, built-in `SampleJobs`, 10-option `ConsoleMenu`, and automatic MySQL/in-memory startup wiring. |
+| **Mayank Chawla** | Tasks, Policy Strategies, Stream Analytics & Verification | `src/steps/` (all 7 files: `AbstractStep.java`, `ComputeStep.java`, `FaultyStep.java`, `SleepStep.java`, `FailurePolicy.java`, `RetryPolicy.java`, `SchedulingStrategy.java`), `src/app/StreamAnalyticsFormatter.java`, `test/PolicyCheck.java`, `test/Phase2Test.java` | Built the `AbstractStep` template method hierarchy and concrete tasks (`SleepStep`, `ComputeStep`, `FaultyStep`), pluggable retry (`FixedDelay`, `ExponentialBackoff`), failure (`SkipDependents`, `FailFast`), and priority ordering (`Alphabetical`, `ShortestTimeoutFirst`) strategy interfaces, Stream API dashboard and `Predicate` filtering (`StreamAnalyticsFormatter`), `PolicyCheck`, and `Phase2Test`. |
